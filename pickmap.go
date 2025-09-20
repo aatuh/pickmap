@@ -1,418 +1,370 @@
 package pickmap
 
 import (
-	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/textproto"
 	"net/url"
-	"strconv"
+	"strings"
+
+	"github.com/aatuh/pickmap/internal"
 )
 
-// TODO: Need to support headers, cookies
-// Constants for input sources.
-const (
-	sourceURL     = "url"
-	sourceBody    = "body"
-	sourceHeader  = "header"
-	sourceHeaders = "headers"
-	sourceCookie  = "cookie"
-	sourceCookies = "cookies"
-)
-
-// bodyData and urlData are aliases for map[string]any
-type bodyData map[string]any
-type urlData map[string]any
-
-// URLDecoder interface for decoding URL values.
-type URLDecoder interface {
-	Decode(values url.Values) (map[string]any, error)
-}
-
-// MapFieldConfig lets define the mapping for extracting a map input.
-//   - Source: if set at a level, it will override any field-level sources in
-//     the children.
-//   - ExpectedType: if set for a leaf field, the value is converted to that
-//     type. For example, "int64", "int", "float64", etc.
-type MapFieldConfig struct {
-	Source       string
-	ExpectedType string
-	DefaultValue any
-	Optional     bool
-	Fields       map[string]*MapFieldConfig
-}
-
-// Pickmap is generic over T which may be a struct or a map.
-type Pickmap struct {
-	urlDecoder    URLDecoder
-	conversionMap map[string]func(any) any
-}
-
-// NewPickmap returns a new Pickmap.
+// PickMap extracts values into an output map based on the given config.
+// It does not mutate the request except for restoring r.Body after any
+// body decoding. On error, returns a PathError with details.
+//
+// Typical sources:
+//   - "query": URL query parameters
+//   - "header": HTTP headers (case-insensitive)
+//   - "cookie": HTTP cookies
+//   - "body": Parsed request body via a BodyDecoder (JSON, form, ...)
+//
+// Lookups:
+//   - If Name is empty, defaults to the field key.
+//   - Body lookups use Path (dot path like "items.0.price"). If Path is
+//     empty, uses Name. If both empty, the value is the whole body.
+//   - When Optional is true and the value is missing, the field is
+//     skipped unless Default is set.
+//
+// Type conversion:
+//   - If Type is empty, the raw value is used.
+//   - If Type is non-empty, a converter must exist for that type name.
+//
+// Nested output:
+//   - If Fields is non-empty, this node is an object and PickMap fills
+//     its children recursively. Leaf nodes are those with no Fields.
+//
+// Use New(...) to configure options (limits, decoders, converters).
 //
 // Parameters:
-//   - urlDecoder: The URL decoder.
-//   - conversionMap: A map of conversion functions.
+//   - r: The request.
+//   - cfg: The config.
 //
 // Returns:
-//   - *Pickmap: The new Pickmap.
-func NewPickmap(
-	urlDecoder URLDecoder, conversionMap map[string]func(any) any,
-) *Pickmap {
-	return &Pickmap{
-		urlDecoder:    urlDecoder,
-		conversionMap: conversionMap,
-	}
-}
-
-// PickMap extracts a map[string]any from the request based on the provided
-// MapFieldConfig. It supports both nested and flat extraction.
-// If a source is set at a higher (parent) level, then child fields will use
-// that source.
-//
-// Parameters:
-//   - r: The HTTP request.
-//   - config: The MapFieldConfig.
-//
-// Returns:
-//   - map[string]any: The extracted map.
-//   - error: Any error that occurred during processing.
-func (o *Pickmap) PickMap(
-	r *http.Request, config *MapFieldConfig,
+//   - map[string]any: The map.
+//   - error: The error if the pickmap fails.
+func (p *Pickmap) PickMap(
+	r *http.Request, cfg *MapFieldConfig,
 ) (map[string]any, error) {
-	// Load body and URL data.
-	bodyData, err := o.bodyToMap(r)
-	if err != nil {
-		return nil, err
-	}
-	urlData, err := o.urlDecoder.Decode(r.URL.Query())
-	if err != nil {
-		return nil, err
-	}
-	// Do not override top-level if not explicitly provided.
-	return o.extractMap(config, config.Source, r, urlData, bodyData), nil
-}
-
-// determineDefaultSource selects the default source based on HTTP method.
-func (o *Pickmap) determineDefaultSource(httpMethod string) string {
-	switch httpMethod {
-	case http.MethodGet:
-		return sourceURL
-	case http.MethodPost, http.MethodPut, http.MethodPatch,
-		http.MethodDelete:
-		return sourceBody
-	default:
-		return sourceBody
-	}
-}
-
-// getValueFromSource retrieves a value for a field from a specific source.
-func (o *Pickmap) getValueFromSource(
-	r *http.Request,
-	field string,
-	source string,
-	urlData urlData,
-	bodyData bodyData,
-) any {
-	switch source {
-	case sourceURL:
-		if val, exists := urlData[field]; exists {
-			return val
-		}
-	case sourceBody:
-		if val, exists := bodyData[field]; exists {
-			return val
-		}
-	case sourceHeader, sourceHeaders:
-		if val := r.Header.Get(field); val != "" {
-			return val
-		}
-	case sourceCookie, sourceCookies:
-		if cookie, err := r.Cookie(field); err == nil {
-			return cookie.Value
-		}
-	default:
-		if len(source) != 0 {
-			panic(fmt.Sprintf("Unknown input source: %s", source))
+	if cfg == nil {
+		return nil, &PathError{
+			Code: ErrInvalidConfig, Path: "/",
+			Msg: "nil config",
 		}
 	}
-	return ""
-}
 
-// bodyToMap decodes the request body (if any) into a map.
-func (o *Pickmap) bodyToMap(r *http.Request) (bodyData, error) {
-	body, err := o.getBody(r)
-	if err != nil {
+	// Prepare decoders once per request (lazy) and keep body cached.
+	bodyCtx := &bodyContext{inited: false}
+
+	out := make(map[string]any)
+	if err := p.execNode(r, bodyCtx, cfg, out, "/"); err != nil {
 		return nil, err
 	}
-	if len(body) == 0 {
-		return nil, nil
-	}
-
-	var m bodyData
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber() // to preserve numeric precision
-	if err = decoder.Decode(&m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return out, nil
 }
 
-// getBody reads and restores the request body.
-func (o *Pickmap) getBody(r *http.Request) ([]byte, error) {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Body.Close()
-	r.Body = io.NopCloser(bytes.NewBuffer(body))
-	return body, nil
+// MapFieldConfig defines a tree of output fields. A node is either
+// an object (Fields != nil and len>0) or a leaf value (Fields nil/empty).
+type MapFieldConfig struct {
+	// Nested object fields. If non-empty, this node is an object.
+	Fields map[string]*MapFieldConfig
+
+	// Leaf-only configuration:
+	Source   string // "query", "header", "cookie", "body"
+	Name     string // source key name; defaults to field name
+	Path     string // body dot-path; defaults to Name
+	Type     string // converter key, e.g. "int", "float64", "bool", "time_rfc3339", "[]string"
+	Optional bool   // skip if missing (unless Default is set)
+	Default  any    // default when missing or empty
 }
 
-// extractMap recursively extracts fields from the request data using a config.
-// The effective source is determined as follows:
-//   - If a parentSource was explicitly provided (non-empty), it takes
-//     precedence.
-//   - Else if the field defines a source, use that.
-//   - Otherwise, use the default source determined by the request.
+// Pickmap is the engine. Build with New(...).
+type Pickmap struct {
+	cfg Config
+}
+
+// New constructs a Pickmap with functional options.
 //
-// extractMap recursively extracts fields from the request data using a config.
-func (o *Pickmap) extractMap(
-	config *MapFieldConfig,
-	parentSource string,
-	r *http.Request,
-	urlData urlData,
-	bodyData bodyData,
-) map[string]any {
-	res := make(map[string]any)
-	if config.Fields == nil {
-		return res
+// Parameters:
+//   - opts: The options.
+//
+// Returns:
+//   - *Pickmap: The pickmap.
+func New(opts ...Option) *Pickmap {
+	cfg := defaultConfig()
+	for _, o := range opts {
+		o(&cfg)
 	}
+	return &Pickmap{cfg: cfg}
+}
 
-	for key, fieldCfg := range config.Fields {
-		// Determine effectiveSource for this field.
-		var effectiveSource string
-		if parentSource != "" {
-			// Parent explicitly defined a source; always use that.
-			effectiveSource = parentSource
-		} else if fieldCfg.Source != "" {
-			// No parent's source, but the field itself defines one.
-			effectiveSource = fieldCfg.Source
-		} else {
-			// No parent's source and none on the field; use the default one.
-			effectiveSource = o.determineDefaultSource(r.Method)
-		}
-
-		if fieldCfg.Fields != nil {
-			// Process nested fields.
-			raw := o.getValueFromSource(r, key, effectiveSource, urlData, bodyData)
-			switch v := raw.(type) {
-			case map[string]any:
-				// The field is a nested object.
-				res[key] = o.extractMapFromRaw(v, fieldCfg, effectiveSource)
-			case []any:
-				// The field is a slice of nested objects.
-				var list []any
-				for _, elem := range v {
-					if m, ok := elem.(map[string]any); ok {
-						list = append(list, o.extractMapFromRaw(m, fieldCfg, effectiveSource))
-					} else {
-						// If the element is not a map, you can either skip it or add it as-is.
-						list = append(list, elem)
-					}
+// execNode walks the config tree and fills "dst" with values.
+func (p *Pickmap) execNode(
+	r *http.Request,
+	bc *bodyContext,
+	cfg *MapFieldConfig,
+	dst map[string]any,
+	path string,
+) error {
+	// Object node
+	if len(cfg.Fields) > 0 {
+		for key, child := range cfg.Fields {
+			sub := make(map[string]any)
+			leaf := (child == nil || len(child.Fields) == 0) &&
+				child != nil &&
+				child.Source != ""
+			if leaf {
+				// Leaf goes straight to value, not a nested object.
+				v, set, err := p.resolveLeaf(r, bc, key, child, path)
+				if err != nil {
+					return err
 				}
-				res[key] = list
-			default:
-				// Fall back to flat composite keys (e.g. "parent.child")
-				nested := make(map[string]any)
-				for subKey := range fieldCfg.Fields {
-					compositeKey := key + "." + subKey
-					val := o.getValueFromSource(
-						r, compositeKey, effectiveSource, urlData, bodyData,
-					)
-					val = convertValue(
-						val,
-						fieldCfg.Fields[subKey].ExpectedType,
-						o.conversionMap,
-					)
-					// If value is missing and field is optional, skip it.
-					if (val == nil || val == "") && fieldCfg.Fields[subKey].Optional {
-						continue
-					}
-					// If value is missing, try default value.
-					if (val == nil || val == "") && fieldCfg.Fields[subKey].DefaultValue != nil {
-						val = fieldCfg.Fields[subKey].DefaultValue
-					}
-					if val != nil && val != "" {
-						nested[subKey] = val
-					}
+				if set {
+					dst[key] = v
 				}
-				if len(nested) > 0 {
-					res[key] = nested
-				}
-			}
-		} else {
-			// Leaf field.
-			val := o.getValueFromSource(
-				r,
-				key,
-				effectiveSource,
-				urlData,
-				bodyData,
-			)
-			// If value is missing and the field is optional, skip it.
-			if (val == nil || val == "") && fieldCfg.Optional {
 				continue
 			}
-			// If value is missing, check for a default value.
-			if (val == nil || val == "") && fieldCfg.DefaultValue != nil {
-				val = fieldCfg.DefaultValue
-			} else {
-				// Otherwise convert the value as needed.
-				val = convertValue(val, fieldCfg.ExpectedType, o.conversionMap)
+			// Recurse into nested object.
+			if child == nil {
+				continue
 			}
-			if val != nil && val != "" {
-				res[key] = val
+			if err := p.execNode(
+				r, bc, child, sub, join(path, key),
+			); err != nil {
+				return err
+			}
+			if len(sub) > 0 {
+				dst[key] = sub
 			}
 		}
+		return nil
 	}
-	return res
+
+	// Leaf at root (rare but allowed)
+	v, set, err := p.resolveLeaf(r, bc, "", cfg, path)
+	if err != nil {
+		return err
+	}
+	if set && v != nil {
+		// Put at root with empty key -> place value directly
+		// into dst["value"]. This avoids losing the value.
+		dst["value"] = v
+	}
+	return nil
 }
 
-// extractMapFromRaw applies nested config on an already parsed raw map.
-func (o *Pickmap) extractMapFromRaw(
-	raw map[string]any, config *MapFieldConfig, parentSource string,
-) map[string]any {
-	res := make(map[string]any)
-	for key, fieldCfg := range config.Fields {
-		if fieldCfg.Fields != nil {
-			// Check if the field is a nested object.
-			if subRaw, ok := raw[key].(map[string]any); ok {
-				nested := o.extractMapFromRaw(subRaw, fieldCfg, parentSource)
-				if len(nested) > 0 {
-					res[key] = nested
-				}
-			} else if arr, ok := raw[key].([]any); ok {
-				// If it's a slice, iterate over each element.
-				var list []any
-				for _, elem := range arr {
-					if m, ok := elem.(map[string]any); ok {
-						list = append(
-							list,
-							o.extractMapFromRaw(m, fieldCfg, parentSource),
-						)
-					} else {
-						list = append(list, elem)
-					}
-				}
-				if len(list) > 0 {
-					res[key] = list
-				}
-			} else {
-				// If nested data is missing, assign default if provided.
-				if !fieldCfg.Optional && fieldCfg.DefaultValue != nil {
-					res[key] = fieldCfg.DefaultValue
-				}
-			}
-		} else {
-			// Leaf field extraction.
-			if val, ok := raw[key]; ok {
-				res[key] = convertValue(
-					val, fieldCfg.ExpectedType, o.conversionMap,
-				)
-			} else {
-				if !fieldCfg.Optional && fieldCfg.DefaultValue != nil {
-					res[key] = fieldCfg.DefaultValue
-				}
-			}
+// resolveLeaf fetches, converts, and returns the leaf value.
+// Returns (value, set, err). "set=false" means the field is skipped.
+func (p *Pickmap) resolveLeaf(
+	r *http.Request,
+	bc *bodyContext,
+	fieldKey string,
+	leaf *MapFieldConfig,
+	path string,
+) (any, bool, error) {
+	source := strings.ToLower(strings.TrimSpace(leaf.Source))
+	if source == "" {
+		return nil, false, &PathError{
+			Code: ErrInvalidSource,
+			Path: path,
+			Msg:  "leaf.Source is empty",
 		}
 	}
-	return res
+
+	name := leaf.Name
+	if name == "" {
+		name = fieldKey
+	}
+
+	// Fetch raw value from source.
+	var (
+		raw any
+		ok  bool
+		err error
+	)
+	switch source {
+	case "query", "url":
+		raw, ok = pickFromQuery(r.URL, name, leaf.Type)
+	case "header":
+		raw, ok = pickFromHeader(r.Header, name, leaf.Type)
+	case "cookie":
+		raw, ok, err = pickFromCookie(r, name)
+	case "body":
+		raw, ok, err = p.pickFromBody(r, bc, name, leaf.Path)
+	default:
+		return nil, false, &PathError{
+			Code: ErrInvalidSource,
+			Path: path,
+			Msg:  fmt.Sprintf("unknown source %q", leaf.Source),
+		}
+	}
+	if err != nil {
+		return nil, false, wrapErr(path, ErrDecode, err,
+			"source read error")
+	}
+
+	// Handle missing.
+	if !ok || internal.IsEmpty(raw) {
+		if leaf.Default != nil {
+			raw = leaf.Default
+			ok = true
+		} else if leaf.Optional {
+			return nil, false, nil
+		}
+	}
+
+	// Convert if needed.
+	if ok && leaf.Type != "" {
+		cv, convOK := p.cfg.Converters[leaf.Type]
+		if !convOK {
+			return nil, false, &PathError{
+				Code: ErrBadType, Path: path,
+				Msg: fmt.Sprintf(
+					"no converter for type %q", leaf.Type),
+			}
+		}
+		out, cerr := cv(raw)
+		if cerr != nil {
+			return nil, false, wrapErr(path, ErrBadType, cerr,
+				"type conversion failed")
+		}
+		return out, true, nil
+	}
+
+	return raw, ok, nil
 }
 
-// convertValue converts a value to the expected type if needed.
-// If a conversion function exists in convMap for the expectedType,
-// it is applied.
-func convertValue(
-	val any, expectedType string, convMap map[string]func(any) any,
-) any {
-	if expectedType == "" {
-		return val
+// pickFromQuery picks a value from URL query parameters.
+// If the requested Type starts with "[]", returns []string.
+func pickFromQuery(u *url.URL, name, typ string) (any, bool) {
+	if u == nil {
+		return nil, false
+	}
+	vs := u.Query()[name]
+	if len(vs) == 0 {
+		return nil, false
+	}
+	if strings.HasPrefix(typ, "[]") {
+		cp := make([]string, len(vs))
+		copy(cp, vs)
+		return cp, true
+	}
+	return vs[0], true
+}
+
+// pickFromHeader picks a value from HTTP headers (case-insensitive).
+// If Type starts with "[]", returns []string.
+func pickFromHeader(h http.Header, name, typ string) (any, bool) {
+	if h == nil {
+		return nil, false
+	}
+	canon := textproto.CanonicalMIMEHeaderKey(name)
+	vs, ok := h[canon]
+	if !ok || len(vs) == 0 {
+		return nil, false
+	}
+	if strings.HasPrefix(typ, "[]") {
+		cp := make([]string, len(vs))
+		copy(cp, vs)
+		return cp, true
+	}
+	return vs[0], true
+}
+
+// pickFromCookie picks a cookie value by name.
+func pickFromCookie(
+	r *http.Request, name string,
+) (any, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	c, err := r.Cookie(name)
+	if errors.Is(err, http.ErrNoCookie) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return c.Value, true, nil
+}
+
+// pickFromBody uses the matching BodyDecoder to read and parse the body.
+// It restores r.Body so downstream handlers can read it again.
+func (p *Pickmap) pickFromBody(
+	r *http.Request,
+	bc *bodyContext,
+	name, dotPath string,
+) (any, bool, error) {
+	if err := p.initBodyContext(r, bc); err != nil {
+		return nil, false, err
+	}
+	if bc.bodyMap == nil {
+		return nil, false, nil
 	}
 
-	// Check for a custom conversion function in the global conversion map.
-	if convMap != nil {
-		if convFunc, ok := convMap[expectedType]; ok {
-			if converted := convFunc(val); converted != nil {
-				return converted
-			}
-		}
+	path := dotPath
+	if path == "" {
+		path = name
+	}
+	if path == "" {
+		// Whole body requested.
+		return bc.bodyMap, true, nil
 	}
 
-	// Attempt to convert based on the expected type.
-	switch expectedType {
-	case "int64":
-		// Check if already int64.
-		if v, ok := val.(int64); ok {
-			return v
-		}
-		// Handle json.Number.
-		if num, ok := val.(json.Number); ok {
-			if intVal, err := num.Int64(); err == nil {
-				return intVal
-			}
-		}
-		// Handle float64.
-		if f, ok := val.(float64); ok {
-			return int64(f)
-		}
-		// Handle string.
-		if s, ok := val.(string); ok {
-			if intVal, err := strconv.ParseInt(s, 10, 64); err == nil {
-				return intVal
-			}
-		}
-	case "int":
-		// Check if already int.
-		if v, ok := val.(int); ok {
-			return v
-		}
-		// Use int64 conversion as intermediary.
-		if converted := convertValue(val, "int64", convMap); converted != val {
-			if int64Val, ok := converted.(int64); ok {
-				return int(int64Val)
-			}
-		}
-	case "float64":
-		// Check if already float64.
-		if v, ok := val.(float64); ok {
-			return v
-		}
-		// Handle json.Number.
-		if num, ok := val.(json.Number); ok {
-			if floatVal, err := num.Float64(); err == nil {
-				return floatVal
-			}
-		}
-		// Handle string.
-		if s, ok := val.(string); ok {
-			if floatVal, err := strconv.ParseFloat(s, 64); err == nil {
-				return floatVal
-			}
-		}
-	case "bool":
-		// Check if already bool.
-		if v, ok := val.(bool); ok {
-			return v
-		}
-		// Handle string.
-		if s, ok := val.(string); ok {
-			if boolVal, err := strconv.ParseBool(s); err == nil {
-				return boolVal
-			}
-		}
+	v, ok := internal.GetByDotPath(bc.bodyMap, path)
+	return v, ok, nil
+}
+
+// initBodyContext performs a single body read+parse per request.
+// It restores r.Body to the original bytes for future consumers.
+func (p *Pickmap) initBodyContext(
+	r *http.Request, bc *bodyContext,
+) error {
+	if bc.inited {
+		return nil
+	}
+	bc.inited = true
+
+	ct := canonicalContentType(r.Header.Get("Content-Type"))
+	dec := p.cfg.pickDecoder(ct)
+	if dec == nil {
+		// No decoder; leave body untouched.
+		return nil
 	}
 
-	return val
+	m, raw, err := dec.Decode(r, p.cfg.MaxBodyBytes)
+	if err != nil {
+		// Attempt best-effort restore if we got raw bytes.
+		if len(raw) > 0 {
+			r.Body = newNopReadCloser(raw)
+		}
+		return wrapErr("/", ErrDecode, err, "body decode failed")
+	}
+
+	// Restore body for later readers.
+	r.Body = newNopReadCloser(raw)
+	bc.bodyMap = m
+	return nil
+}
+
+// bodyContext caches the parsed body and raw bytes across field reads.
+type bodyContext struct {
+	inited  bool
+	bodyMap map[string]any
+}
+
+// join forms a child path for error messages.
+func join(parent, child string) string {
+	if parent == "" || parent == "/" {
+		if child == "" {
+			return "/"
+		}
+		return "/" + child
+	}
+	if child == "" {
+		return parent
+	}
+	return parent + "/" + child
 }
